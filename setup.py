@@ -1,6 +1,13 @@
+from glob import glob
+import os
+
 from setuptools import find_packages, setup
 
 package_name = 'gaze_sam_depth'
+
+
+def package_files(directory):
+    return [f for f in glob(os.path.join(directory, '**', '*'), recursive=True) if os.path.isfile(f)]
 
 setup(
     name=package_name,
@@ -10,6 +17,9 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/assets/checkpoints', package_files('assets/checkpoints')),
+        ('share/' + package_name + '/assets/configs', package_files('assets/configs')),
+        ('share/' + package_name + '/assets/videos', package_files('assets/videos')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -25,6 +35,8 @@ setup(
     entry_points={
         'console_scripts': [
             'depth_finder = gaze_sam_depth.depth_finder:main',
+            'gaze_sam_seg = gaze_sam_depth.gaze_sam_seg:main',
+            'sam_test = gaze_sam_depth.sam_test:main',
         ],
     },
 )

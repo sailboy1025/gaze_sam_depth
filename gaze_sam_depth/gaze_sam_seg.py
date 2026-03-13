@@ -12,6 +12,7 @@ import rclpy
 from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from sensor_msgs.msg import Image
+from std_msgs.msg import Bool
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -32,14 +33,14 @@ def _resolve_share_dir() -> Path:
 
 
 def _resolve_default_checkpoint(share_dir: Path) -> str:
-    return str(share_dir / 'assets/checkpoints/sam2.1_hiera_small.pt')
+    return str(share_dir / 'assets/checkpoints/sam2.1_hiera_tiny.pt')
 
 
 def _resolve_default_model_cfg(share_dir: Path) -> str:
-    cfg = share_dir / 'assets/configs/sam2.1/sam2.1_hiera_s.yaml'
+    cfg = share_dir / 'assets/configs/sam2.1/sam2.1_hiera_t.yaml'
     if cfg.exists():
         return _normalize_config_name(str(cfg))
-    return 'configs/sam2.1/sam2.1_hiera_s.yaml'
+    return 'configs/sam2.1/sam2.1_hiera_t.yaml'
 
 
 def _normalize_config_name(model_cfg: str) -> str:
@@ -96,10 +97,16 @@ class Sam2Runtime:
             return None
 
         if isinstance(output, np.ndarray):
+            if output.ndim == 4:
+                return output[0, 0] > 0.0
             if output.ndim == 2:
                 return output.astype(bool)
             if output.ndim == 3:
-                return output[0].astype(bool)
+                if output.shape[0] == 1:
+                    return output[0] > 0.0
+                if output.shape[-1] == 1:
+                    return output[..., 0] > 0.0
+                return output[0] > 0.0
 
         if isinstance(output, (list, tuple)):
             for item in reversed(output):
@@ -132,6 +139,7 @@ class GazeSamSeg(Node):
 
         self.declare_parameter('image_topic', '/zed/zed_node/left/color/rect/image')
         self.declare_parameter('gaze_topic', '/gaze_pixel')
+        self.declare_parameter('lock_topic', '/gaze_sam/lock')
         self.declare_parameter('gaze_coordinates_are_normalized', True)
         self.declare_parameter('mask_topic', '/gaze_sam/mask')
         self.declare_parameter('sam2_checkpoint', default_checkpoint)
@@ -140,6 +148,7 @@ class GazeSamSeg(Node):
 
         self._image_topic = str(self.get_parameter('image_topic').value)
         self._gaze_topic = str(self.get_parameter('gaze_topic').value)
+        self._lock_topic = str(self.get_parameter('lock_topic').value)
         self._mask_topic = str(self.get_parameter('mask_topic').value)
         self._gaze_normalized = bool(
             self.get_parameter('gaze_coordinates_are_normalized').value,
@@ -165,13 +174,15 @@ class GazeSamSeg(Node):
 
         self.create_subscription(Image, self._image_topic, self._on_image, 10)
         self.create_subscription(Vector3, self._gaze_topic, self._on_gaze, 10)
+        self.create_subscription(Bool, self._lock_topic, self._on_lock, 10)
         self._mask_pub = self.create_publisher(Image, self._mask_topic, 10)
 
         self.get_logger().info(
-            'gaze_sam_seg ready. image_topic=%s gaze_topic=%s mask_topic=%s sam2_ready=%s'
+            'gaze_sam_seg ready. image_topic=%s gaze_topic=%s lock_topic=%s mask_topic=%s sam2_ready=%s'
             % (
                 self._image_topic,
                 self._gaze_topic,
+                self._lock_topic,
                 self._mask_topic,
                 self._sam2 is not None,
             ),
@@ -207,6 +218,18 @@ class GazeSamSeg(Node):
             return
 
         self._latest_gaze = (x, y)
+
+    def _on_lock(self, msg: Bool) -> None:
+        if not msg.data:
+            return
+        if self._latest_gaze is None:
+            self.get_logger().warning('Received lock=True but no valid gaze point yet.')
+            return
+
+        self._locked_gaze = self._latest_gaze
+        self._needs_relock = True
+        self.get_logger().info(f'Relocked target to gaze {self._locked_gaze}.')
+        
 
     def _on_image(self, msg: Image) -> None:
         frame = self._image_to_bgr(msg)

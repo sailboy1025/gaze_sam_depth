@@ -20,6 +20,7 @@ setup(
         ('share/' + package_name + '/assets/checkpoints', package_files('assets/checkpoints')),
         ('share/' + package_name + '/assets/configs', package_files('assets/configs')),
         ('share/' + package_name + '/assets/videos', package_files('assets/videos')),
+        ('share/' + package_name + '/launch', package_files('launch')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -37,6 +38,8 @@ setup(
             'depth_finder = gaze_sam_depth.depth_finder:main',
             'gaze_sam_seg = gaze_sam_depth.gaze_sam_seg:main',
             'sam_test = gaze_sam_depth.sam_test:main',
+            'object_localization = gaze_sam_depth.object_localization:main',
+            'gaze_compensation = gaze_sam_depth.gaze_compensation:main',
         ],
     },
 )

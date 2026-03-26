@@ -31,15 +31,26 @@ def main():
     try:
         share_dir = Path(get_package_share_directory("gaze_sam_depth"))
     except Exception:
-        share_dir = PACKAGE_ROOT
-
+        print(
+            "Could not find package share directory. Make sure to source your ROS2 workspace after building. "
+            "Falling back to relative paths for checkpoint and video.",
+            file=sys.stderr,
+        )
+        share_dir = None
     default_checkpoint = share_dir / "assets/checkpoints/sam2.1_hiera_small.pt"
     if not default_checkpoint.exists():
-        default_checkpoint = PACKAGE_ROOT / "assets/checkpoints/sam2.1_hiera_small.pt"
-
+        print(
+            "Could not find checkpoint at expected location. Make sure to source your ROS2 workspace after building. "
+            "Falling back to relative path for checkpoint.",
+            file=sys.stderr,
+        )
     default_video = share_dir / "assets/videos/aquarium.mp4"
     if not default_video.exists():
-        default_video = PACKAGE_ROOT / "assets/videos/aquarium.mp4"
+        print(
+            "Could not find video at expected location. Make sure to source your ROS2 workspace after building. "
+            "Falling back to relative path for video.",
+            file=sys.stderr,
+        )
 
     parser = argparse.ArgumentParser(description="Minimal SAM2 video tracking demo")
     parser.add_argument(
@@ -61,15 +72,6 @@ def main():
 
     config_name = args.config
     config_path = Path(config_name)
-    if config_path.is_absolute():
-        sam2_pkg_root = SAM_ROOT / "sam2"
-        try:
-            config_name = str(config_path.resolve().relative_to(sam2_pkg_root.resolve()))
-        except ValueError as exc:
-            raise ValueError(
-                "Absolute --config must be inside segment-anything-2-real-time/sam2. "
-                "Example: --config configs/sam2.1/sam2.1_hiera_s.yaml"
-            ) from exc
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for this SAM2 camera predictor demo.")

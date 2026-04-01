@@ -3,13 +3,16 @@
 import importlib
 from typing import Any
 
-from geometry_msgs.msg import Vector3
+from geometry_msgs.msg import PoseStamped, TransformStamped, Vector3
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.time import Time
 from sensor_msgs.msg import Image, PointCloud2
 from sensor_msgs_py import point_cloud2
+from scipy.spatial.transform import Rotation as R
 import time
+from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 
 
 class ObjectLocalizationNode(Node):
@@ -17,7 +20,7 @@ class ObjectLocalizationNode(Node):
     Subscribe to RGB image + gaze point + point cloud.
     Do red color threshold around gaze point.
     Visualize with green overlay.
-    Return 3D center of detected red pixels.
+    Return 3D centroid of detected red pixels.
     """
 
     def __init__(self, visualize: bool = True) -> None:
@@ -27,8 +30,16 @@ class ObjectLocalizationNode(Node):
         self.declare_parameter('gaze_topic', '/gaze_pixel')
         self.declare_parameter('pointcloud_topic', '/zed/zed_node/point_cloud/cloud_registered')
         self.declare_parameter('visualize_topic', '/object_localization/visualization')
-        self.declare_parameter('center_3d_topic', '/object_localization/center_3d')
+        self.declare_parameter('centroid_topic', '/object_localization/centroid')
+        self.declare_parameter('center_3d_topic', '')  # legacy compatibility
         self.declare_parameter('gaze_coordinates_are_normalized', True)
+        self.declare_parameter('publish_centroid_tf', True)
+        self.declare_parameter('centroid_parent_frame', 'zed_left_camera_frame_optical')
+        self.declare_parameter('centroid_child_frame', 'centroid')
+        self.declare_parameter('ee_pose_topic', '/right/manip/measured/tool_int_pose')
+        self.declare_parameter('publish_gc_ee_pose_tf', True)
+        self.declare_parameter('gc_ee_parent_frame', 'map')
+        self.declare_parameter('gc_ee_child_frame', 'gc_ee_pose')
         
         # Color threshold parameters for RED
         self.declare_parameter('red_h_min', 0)
@@ -50,10 +61,20 @@ class ObjectLocalizationNode(Node):
         image_topic = self.get_parameter('image_topic').value
         gaze_topic = self.get_parameter('gaze_topic').value
         pointcloud_topic = self.get_parameter('pointcloud_topic').value
+        ee_pose_topic = self.get_parameter('ee_pose_topic').value
         visualize_topic = self.get_parameter('visualize_topic').value
-        center_3d_topic = self.get_parameter('center_3d_topic').value
+        centroid_topic = str(self.get_parameter('centroid_topic').value)
+        legacy_center_topic = str(self.get_parameter('center_3d_topic').value)
+        if (not centroid_topic.strip()) and legacy_center_topic.strip():
+            centroid_topic = legacy_center_topic
         
         self._gaze_normalized = bool(self.get_parameter('gaze_coordinates_are_normalized').value)
+        self._publish_centroid_tf = bool(self.get_parameter('publish_centroid_tf').value)
+        self._publish_gc_ee_pose_tf = bool(self.get_parameter('publish_gc_ee_pose_tf').value)
+        self._centroid_parent_frame = str(self.get_parameter('centroid_parent_frame').value)
+        self._centroid_child_frame = str(self.get_parameter('centroid_child_frame').value)
+        self._gc_ee_parent_frame = str(self.get_parameter('gc_ee_parent_frame').value)
+        self._gc_ee_child_frame = str(self.get_parameter('gc_ee_child_frame').value)
         self._visualize = visualize
         self._gaze_window_size = int(self.get_parameter('gaze_window_size').value)
         self._max_point_samples = int(self.get_parameter('max_point_samples').value)
@@ -74,8 +95,8 @@ class ObjectLocalizationNode(Node):
         self._latest_gaze: tuple[int, int] | None = None
         self._image_width = 0
         self._image_height = 0
-        self._filtered_center_3d: np.ndarray | None = None
-        self._last_center_publish_time = 0.0
+        self._filtered_centroid: np.ndarray | None = None
+        self._last_centroid_publish_time = 0.0
         
         # Subscriptions
         self._image_sub = self.create_subscription(
@@ -96,14 +117,27 @@ class ObjectLocalizationNode(Node):
             self._pointcloud_callback,
             10,
         )
+        self._ee_pose_sub = self.create_subscription(
+            PoseStamped,
+            ee_pose_topic,
+            self._ee_pose_callback,
+            10,
+        )
         
         # Publications
         self._viz_pub = self.create_publisher(Image, visualize_topic, 1)
-        self._center_3d_pub = self.create_publisher(Vector3, center_3d_topic, 1)
+        self._centroid_pub = self.create_publisher(Vector3, centroid_topic, 1)
+        self._tf_broadcaster = TransformBroadcaster(self) if self._publish_centroid_tf else None
+        self._tf_buffer = Buffer() if self._publish_centroid_tf else None
+        self._tf_listener = TransformListener(self._tf_buffer, self) if self._publish_centroid_tf else None
         
         self.get_logger().info(
             f'ObjectLocalization started. image={image_topic} gaze={gaze_topic} '
-            f'pointcloud={pointcloud_topic} visualize={self._visualize}'
+            f'pointcloud={pointcloud_topic} visualize={self._visualize} '
+            f'centroid_topic={centroid_topic} publish_centroid_tf={self._publish_centroid_tf} '
+            f'centroid_frame={self._centroid_parent_frame if self._centroid_parent_frame else "<pointcloud_frame>"} '
+            f'publish_gc_ee_pose_tf={self._publish_gc_ee_pose_tf} '
+            f'gc_ee={self._gc_ee_parent_frame}->{self._gc_ee_child_frame}'
         )
 
     def _image_callback(self, msg: Image) -> None:
@@ -169,6 +203,29 @@ class ObjectLocalizationNode(Node):
     def _pointcloud_callback(self, msg: PointCloud2) -> None:
         """Store latest point cloud."""
         self._latest_pointcloud = msg
+
+    def _ee_pose_callback(self, msg: PoseStamped) -> None:
+        if not self._publish_gc_ee_pose_tf or self._tf_broadcaster is None:
+            return
+
+        parent_frame = self._gc_ee_parent_frame.strip() or 'map'
+        child_frame = self._gc_ee_child_frame.strip() or 'gc_ee_pose'
+
+        tf_msg = TransformStamped()
+        if msg.header.stamp.sec == 0 and msg.header.stamp.nanosec == 0:
+            tf_msg.header.stamp = self.get_clock().now().to_msg()
+        else:
+            tf_msg.header.stamp = msg.header.stamp
+        tf_msg.header.frame_id = parent_frame
+        tf_msg.child_frame_id = child_frame
+        tf_msg.transform.translation.x = float(msg.pose.position.x)
+        tf_msg.transform.translation.y = float(msg.pose.position.y)
+        tf_msg.transform.translation.z = float(msg.pose.position.z)
+        tf_msg.transform.rotation.x = float(msg.pose.orientation.x)
+        tf_msg.transform.rotation.y = float(msg.pose.orientation.y)
+        tf_msg.transform.rotation.z = float(msg.pose.orientation.z)
+        tf_msg.transform.rotation.w = float(msg.pose.orientation.w)
+        self._tf_broadcaster.sendTransform(tf_msg)
 
     def _robust_center(self, points_xyz: list[tuple[float, float, float]]) -> np.ndarray | None:
         """Reject outliers using robust distance-to-median, then return mean center."""
@@ -243,7 +300,7 @@ class ObjectLocalizationNode(Node):
         )
         
         # Get 3D points from cloud
-        center_3d = None
+        centroid = None
         valid_points_count = 0
         now_sec = time.time()
         if len(red_pixels_global[0]) > 0:
@@ -288,28 +345,35 @@ class ObjectLocalizationNode(Node):
                         raw_center = self._robust_center(valid_3d_points)
                         if raw_center is not None:
                             alpha = max(0.0, min(1.0, self._center_filter_alpha))
-                            if self._filtered_center_3d is None:
-                                self._filtered_center_3d = raw_center
+                            if self._filtered_centroid is None:
+                                self._filtered_centroid = raw_center
                             else:
-                                self._filtered_center_3d = (
-                                    alpha * raw_center + (1.0 - alpha) * self._filtered_center_3d
+                                self._filtered_centroid = (
+                                    alpha * raw_center + (1.0 - alpha) * self._filtered_centroid
                                 )
-                            center_3d = self._filtered_center_3d
-                            self._last_center_publish_time = now_sec
+                            centroid = self._filtered_centroid
+                            self._last_centroid_publish_time = now_sec
                     elif (
-                        self._filtered_center_3d is not None
-                        and (now_sec - self._last_center_publish_time) <= self._hold_last_center_sec
+                        self._filtered_centroid is not None
+                        and (now_sec - self._last_centroid_publish_time) <= self._hold_last_center_sec
                     ):
-                        # Briefly hold previous center across short depth dropouts.
-                        center_3d = self._filtered_center_3d
+                        # Briefly hold previous centroid across short depth dropouts.
+                        centroid = self._filtered_centroid
 
-                    if center_3d is not None:
-                        center_msg = Vector3(
-                            x=float(center_3d[0]),
-                            y=float(center_3d[1]),
-                            z=float(center_3d[2]),
+                    if centroid is not None:
+                        source_frame = str(self._latest_pointcloud.header.frame_id).strip()
+                        output_frame = self._centroid_parent_frame.strip() or source_frame
+                        centroid_out = self._transform_point_to_frame(centroid, source_frame, output_frame)
+                        if centroid_out is None:
+                            return
+
+                        centroid_msg = Vector3(
+                            x=float(centroid_out[0]),
+                            y=float(centroid_out[1]),
+                            z=float(centroid_out[2]),
                         )
-                        self._center_3d_pub.publish(center_msg)
+                        self._centroid_pub.publish(centroid_msg)
+                        self._publish_centroid_tf_msg(centroid_out, output_frame)
         
         # Visualization: overlay green on detected red pixels
         if self._visualize:
@@ -329,10 +393,10 @@ class ObjectLocalizationNode(Node):
                 2,
             )
             
-            # Draw 3D center projection if available
-            if center_3d is not None:
+            # Draw 3D centroid projection if available
+            if centroid is not None:
                 status_text = (
-                    f'3D Center:({center_3d[0]:.2f}, {center_3d[1]:.2f}, {center_3d[2]:.2f}) '
+                    f'3D Centroid:({centroid[0]:.2f}, {centroid[1]:.2f}, {centroid[2]:.2f}) '
                     f'red={len(red_pixels_global[0])} valid3d={valid_points_count}'
                 )
                 self._cv2.putText(
@@ -358,9 +422,72 @@ class ObjectLocalizationNode(Node):
         elapsed = time.time() - start_time
         self.get_logger().info(
             f'Process: red={len(red_pixels_global[0])}, valid3d={valid_points_count}, '
-            f'center={center_3d is not None}. '
+            f'centroid={centroid is not None}. '
             f'Time: {elapsed*1000:.1f}ms'
         )
+
+    def _transform_point_to_frame(
+        self,
+        point_xyz: np.ndarray,
+        source_frame: str,
+        target_frame: str,
+    ) -> np.ndarray | None:
+        point_out = np.asarray(point_xyz, dtype=np.float64)
+        if not source_frame or not target_frame or source_frame == target_frame:
+            return point_out
+
+        if self._tf_buffer is None:
+            return None
+
+        try:
+            tf_msg = self._tf_buffer.lookup_transform(
+                target_frame,
+                source_frame,
+                Time(),
+            )
+        except TransformException as exc:
+            self.get_logger().warn(
+                f'Cannot transform centroid {source_frame} -> {target_frame}: {exc}'
+            )
+            return None
+
+        trans = tf_msg.transform.translation
+        rot = tf_msg.transform.rotation
+        t = np.array([float(trans.x), float(trans.y), float(trans.z)], dtype=np.float64)
+        q = np.array([float(rot.x), float(rot.y), float(rot.z), float(rot.w)], dtype=np.float64)
+        return R.from_quat(q).apply(point_out) + t
+
+    def _tf_to_matrix(self, tf_msg: TransformStamped) -> np.ndarray:
+        tr = tf_msg.transform.translation
+        rot = tf_msg.transform.rotation
+        q = np.array([float(rot.x), float(rot.y), float(rot.z), float(rot.w)], dtype=np.float64)
+        t = np.array([float(tr.x), float(tr.y), float(tr.z)], dtype=np.float64)
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = R.from_quat(q).as_matrix()
+        mat[:3, 3] = t
+        return mat
+
+    def _publish_centroid_tf_msg(self, centroid_in_parent: np.ndarray, parent_frame: str) -> None:
+        if self._tf_broadcaster is None:
+            return
+
+        if not parent_frame:
+            return
+
+        child_frame = self._centroid_child_frame.strip() or 'centroid'
+
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp = self.get_clock().now().to_msg()
+        tf_msg.header.frame_id = parent_frame
+        tf_msg.child_frame_id = child_frame
+        tf_msg.transform.translation.x = float(centroid_in_parent[0])
+        tf_msg.transform.translation.y = float(centroid_in_parent[1])
+        tf_msg.transform.translation.z = float(centroid_in_parent[2])
+        tf_msg.transform.rotation.x = 0.0
+        tf_msg.transform.rotation.y = 0.0
+        tf_msg.transform.rotation.z = 0.0
+        tf_msg.transform.rotation.w = 1.0
+        self._tf_broadcaster.sendTransform(tf_msg)
 
 
 def main(args=None):

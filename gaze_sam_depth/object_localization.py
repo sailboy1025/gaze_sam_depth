@@ -1,6 +1,7 @@
-"""Fast red color segmentation + point cloud localization with green visualization."""
+"""Gaze-driven KD-tree point cloud localization with green visualization."""
 
 import importlib
+import struct
 from typing import Any
 
 from geometry_msgs.msg import PoseStamped, TransformStamped, Vector3
@@ -8,8 +9,9 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import Image, PointCloud2
+from sensor_msgs.msg import Image, PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as R
 import time
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
@@ -18,9 +20,8 @@ from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformL
 class ObjectLocalizationNode(Node):
     """
     Subscribe to RGB image + gaze point + point cloud.
-    Do red color threshold around gaze point.
     Visualize with green overlay.
-    Return 3D centroid of detected red pixels.
+    Return 3D centroid of the valid seed point near gaze.
     """
 
     def __init__(self, visualize: bool = True) -> None:
@@ -29,6 +30,14 @@ class ObjectLocalizationNode(Node):
         self.declare_parameter('image_topic', '/zed/zed_node/rgb/color/rect/image')
         self.declare_parameter('gaze_topic', '/gaze_pixel')
         self.declare_parameter('pointcloud_topic', '/zed/zed_node/point_cloud/cloud_registered')
+        self.declare_parameter(
+            'nearby_pointcloud_topic',
+            '/object_localization/nearby_pointcloud',
+        )
+        self.declare_parameter(
+            'nearby_pointcloud_viz_topic',
+            '/object_localization/nearby_pointcloud_viz',
+        )
         self.declare_parameter('visualize_topic', '/object_localization/visualization')
         self.declare_parameter('centroid_topic', '/object_localization/centroid')
         self.declare_parameter('center_3d_topic', '')  # legacy compatibility
@@ -41,26 +50,14 @@ class ObjectLocalizationNode(Node):
         self.declare_parameter('gc_ee_parent_frame', 'map')
         self.declare_parameter('gc_ee_child_frame', 'gc_ee_pose')
         
-        # Color threshold parameters for RED
-        self.declare_parameter('red_h_min', 0)
-        self.declare_parameter('red_h_max', 20)
-        self.declare_parameter('red_h_min2', 170)
-        self.declare_parameter('red_h_max2', 180)
-        self.declare_parameter('red_s_min', 100)
-        self.declare_parameter('red_s_max', 255)
-        self.declare_parameter('red_v_min', 50)
-        self.declare_parameter('red_v_max', 255)
-        
-        # Search window around gaze point
-        self.declare_parameter('gaze_window_size', 100)
-        self.declare_parameter('max_point_samples', 3000)
-        self.declare_parameter('min_valid_points', 30)
-        self.declare_parameter('center_filter_alpha', 0.35)
-        self.declare_parameter('hold_last_center_sec', 0.3)
+        self.declare_parameter('seed_pixel_search_radius', 5)
+        self.declare_parameter('search_radius_m', 0.1)
         
         image_topic = self.get_parameter('image_topic').value
         gaze_topic = self.get_parameter('gaze_topic').value
         pointcloud_topic = self.get_parameter('pointcloud_topic').value
+        nearby_pointcloud_topic = self.get_parameter('nearby_pointcloud_topic').value
+        nearby_pointcloud_viz_topic = self.get_parameter('nearby_pointcloud_viz_topic').value
         ee_pose_topic = self.get_parameter('ee_pose_topic').value
         visualize_topic = self.get_parameter('visualize_topic').value
         centroid_topic = str(self.get_parameter('centroid_topic').value)
@@ -76,11 +73,8 @@ class ObjectLocalizationNode(Node):
         self._gc_ee_parent_frame = str(self.get_parameter('gc_ee_parent_frame').value)
         self._gc_ee_child_frame = str(self.get_parameter('gc_ee_child_frame').value)
         self._visualize = visualize
-        self._gaze_window_size = int(self.get_parameter('gaze_window_size').value)
-        self._max_point_samples = int(self.get_parameter('max_point_samples').value)
-        self._min_valid_points = int(self.get_parameter('min_valid_points').value)
-        self._center_filter_alpha = float(self.get_parameter('center_filter_alpha').value)
-        self._hold_last_center_sec = float(self.get_parameter('hold_last_center_sec').value)
+        self._seed_pixel_search_radius = int(self.get_parameter('seed_pixel_search_radius').value)
+        self._search_radius_m = float(self.get_parameter('search_radius_m').value)
         
         self._cv2: Any | None = None
         if self._visualize:
@@ -95,8 +89,6 @@ class ObjectLocalizationNode(Node):
         self._latest_gaze: tuple[int, int] | None = None
         self._image_width = 0
         self._image_height = 0
-        self._filtered_centroid: np.ndarray | None = None
-        self._last_centroid_publish_time = 0.0
         
         # Subscriptions
         self._image_sub = self.create_subscription(
@@ -127,6 +119,16 @@ class ObjectLocalizationNode(Node):
         # Publications
         self._viz_pub = self.create_publisher(Image, visualize_topic, 1)
         self._centroid_pub = self.create_publisher(Vector3, centroid_topic, 1)
+        self._nearby_pointcloud_pub = self.create_publisher(
+            PointCloud2,
+            nearby_pointcloud_topic,
+            1,
+        )
+        self._nearby_pointcloud_viz_pub = self.create_publisher(
+            PointCloud2,
+            nearby_pointcloud_viz_topic,
+            1,
+        )
         self._tf_broadcaster = TransformBroadcaster(self) if self._publish_centroid_tf else None
         self._tf_buffer = Buffer() if self._publish_centroid_tf else None
         self._tf_listener = TransformListener(self._tf_buffer, self) if self._publish_centroid_tf else None
@@ -135,6 +137,9 @@ class ObjectLocalizationNode(Node):
             f'ObjectLocalization started. image={image_topic} gaze={gaze_topic} '
             f'pointcloud={pointcloud_topic} visualize={self._visualize} '
             f'centroid_topic={centroid_topic} publish_centroid_tf={self._publish_centroid_tf} '
+            f'nearby_pointcloud_topic={nearby_pointcloud_topic} '
+            f'nearby_pointcloud_viz_topic={nearby_pointcloud_viz_topic} '
+            f'search_radius_m={self._search_radius_m:.3f} '
             f'centroid_frame={self._centroid_parent_frame if self._centroid_parent_frame else "<pointcloud_frame>"} '
             f'publish_gc_ee_pose_tf={self._publish_gc_ee_pose_tf} '
             f'gc_ee={self._gc_ee_parent_frame}->{self._gc_ee_child_frame}'
@@ -227,177 +232,182 @@ class ObjectLocalizationNode(Node):
         tf_msg.transform.rotation.w = float(msg.pose.orientation.w)
         self._tf_broadcaster.sendTransform(tf_msg)
 
-    def _robust_center(self, points_xyz: list[tuple[float, float, float]]) -> np.ndarray | None:
-        """Reject outliers using robust distance-to-median, then return mean center."""
+    def _gaze_pixel_to_cloud_uv(self, gaze_x: int, gaze_y: int) -> tuple[int, int]:
+        """Map an image pixel to the registered point cloud grid."""
+        cloud = self._latest_pointcloud
+        if cloud is None or cloud.width <= 0 or cloud.height <= 0:
+            return -1, -1
+
+        if self._image_width <= 1 or self._image_height <= 1:
+            return -1, -1
+
+        if cloud.width <= 1:
+            cloud_u = 0
+        else:
+            cloud_u = int(round(gaze_x * (cloud.width - 1) / float(self._image_width - 1)))
+
+        if cloud.height <= 1:
+            cloud_v = 0
+        else:
+            cloud_v = int(round(gaze_y * (cloud.height - 1) / float(self._image_height - 1)))
+
+        return cloud_u, cloud_v
+
+    def _find_seed_point_from_gaze(self, gaze_x: int, gaze_y: int) -> np.ndarray | None:
+        """Find a valid 3D seed point near the gaze pixel in the registered point cloud."""
+        cloud = self._latest_pointcloud
+        if cloud is None or cloud.width <= 0 or cloud.height <= 0:
+            return None
+
+        center_u, center_v = self._gaze_pixel_to_cloud_uv(gaze_x, gaze_y)
+        if center_u < 0 or center_v < 0:
+            return None
+
+        max_radius = max(0, self._seed_pixel_search_radius)
+        for pixel_radius in range(max_radius + 1):
+            uvs: list[tuple[int, int]] = []
+            for dy in range(-pixel_radius, pixel_radius + 1):
+                for dx in range(-pixel_radius, pixel_radius + 1):
+                    if dx * dx + dy * dy > pixel_radius * pixel_radius:
+                        continue
+                    u = center_u + dx
+                    v = center_v + dy
+                    if 0 <= u < cloud.width and 0 <= v < cloud.height:
+                        uvs.append((u, v))
+
+            if not uvs:
+                continue
+
+            for pt in point_cloud2.read_points(
+                cloud,
+                field_names=('x', 'y', 'z'),
+                skip_nans=False,
+                uvs=uvs,
+            ):
+                x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
+                if np.isfinite(x) and np.isfinite(y) and np.isfinite(z) and 0.0 < z < 10.0:
+                    return np.array([x, y, z], dtype=np.float32)
+
+        return None
+
+    def _publish_nearby_pointcloud(self, seed_point: np.ndarray) -> int:
+        """Publish all points within the configured radius around the seed point."""
+        cloud = self._latest_pointcloud
+        if cloud is None:
+            return 0
+
+        points = self._cloud_to_numpy_points(cloud)
+        if points is None or points.shape[0] == 0:
+            return 0
+
+        tree = cKDTree(points)
+        indices = tree.query_ball_point(seed_point.astype(np.float64), r=self._search_radius_m)
+        if not indices:
+            return 0
+
+        nearby_points = points[np.asarray(indices, dtype=np.int32)]
+        nearby_msg = point_cloud2.create_cloud_xyz32(cloud.header, nearby_points.tolist())
+        self._nearby_pointcloud_pub.publish(nearby_msg)
+        self._publish_nearby_pointcloud_viz(cloud, nearby_points, seed_point)
+        return int(nearby_points.shape[0])
+
+    def _publish_nearby_pointcloud_viz(
+        self,
+        cloud: PointCloud2,
+        nearby_points: np.ndarray,
+        seed_point: np.ndarray,
+    ) -> None:
+        """Publish a colored point cloud for RViz highlighting."""
+        if nearby_points.size == 0:
+            return
+
+        fields = [
+            PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+            PointField(name='rgb', offset=12, datatype=PointField.FLOAT32, count=1),
+        ]
+
+        seed_idx = int(np.argmin(np.linalg.norm(nearby_points - seed_point[None, :], axis=1)))
+        colored_points: list[tuple[float, float, float, float]] = []
+        for idx, pt in enumerate(nearby_points):
+            if idx == seed_idx:
+                rgb = self._pack_rgb_float(0, 255, 0)
+            else:
+                rgb = self._pack_rgb_float(255, 215, 0)
+            colored_points.append((float(pt[0]), float(pt[1]), float(pt[2]), rgb))
+
+        colored_msg = point_cloud2.create_cloud(cloud.header, fields, colored_points)
+        self._nearby_pointcloud_viz_pub.publish(colored_msg)
+
+    def _pack_rgb_float(self, r: int, g: int, b: int) -> float:
+        """Pack RGB bytes into a float32 value for PointCloud2 RGB fields."""
+        packed = struct.unpack('I', struct.pack('BBBB', b, g, r, 0))[0]
+        return struct.unpack('f', struct.pack('I', packed))[0]
+
+    def _cloud_to_numpy_points(self, cloud: PointCloud2) -> np.ndarray | None:
+        """Convert a PointCloud2 message to an Nx3 array of finite XYZ points."""
+        points_xyz: list[tuple[float, float, float]] = []
+        for pt in point_cloud2.read_points(
+            cloud,
+            field_names=('x', 'y', 'z'),
+            skip_nans=False,
+        ):
+            x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
+            if np.isfinite(x) and np.isfinite(y) and np.isfinite(z) and 0.0 < z < 10.0:
+                points_xyz.append((x, y, z))
+
         if not points_xyz:
             return None
 
-        pts = np.asarray(points_xyz, dtype=np.float32)
-        if pts.shape[0] == 1:
-            return pts[0]
-
-        med = np.median(pts, axis=0)
-        d = np.linalg.norm(pts - med, axis=1)
-        d_med = float(np.median(d))
-        mad = float(np.median(np.abs(d - d_med)))
-
-        if mad > 1e-6:
-            sigma = 1.4826 * mad
-            keep_mask = d <= (d_med + 3.0 * sigma)
-        else:
-            # Fallback when MAD is near zero; keep most inliers.
-            keep_mask = d <= np.percentile(d, 80)
-
-        inliers = pts[keep_mask]
-        if inliers.shape[0] < max(1, self._min_valid_points // 2):
-            inliers = pts
-
-        return np.mean(inliers, axis=0)
+        return np.asarray(points_xyz, dtype=np.float32)
 
     def _process(self) -> None:
         """
-        Main processing: red segmentation + point cloud localization.
+        Main processing: gaze-to-3D seed lookup + radius-based point cloud localization.
         """
         start_time = time.time()
         
         image = self._latest_rgb_image.copy()
         gaze_x, gaze_y = self._latest_gaze
-        
-        # Red color threshold in HSV
-        hsv = self._cv2.cvtColor(image, self._cv2.COLOR_BGR2HSV)
-        
-        red_h_min = int(self.get_parameter('red_h_min').value)
-        red_h_max = int(self.get_parameter('red_h_max').value)
-        red_h_min2 = int(self.get_parameter('red_h_min2').value)
-        red_h_max2 = int(self.get_parameter('red_h_max2').value)
-        red_s_min = int(self.get_parameter('red_s_min').value)
-        red_s_max = int(self.get_parameter('red_s_max').value)
-        red_v_min = int(self.get_parameter('red_v_min').value)
-        red_v_max = int(self.get_parameter('red_v_max').value)
-        
-        lower_red1 = np.array([red_h_min, red_s_min, red_v_min])
-        upper_red1 = np.array([red_h_max, red_s_max, red_v_max])
-        lower_red2 = np.array([red_h_min2, red_s_min, red_v_min])
-        upper_red2 = np.array([red_h_max2, red_s_max, red_v_max])
-        
-        mask1 = self._cv2.inRange(hsv, lower_red1, upper_red1)
-        mask2 = self._cv2.inRange(hsv, lower_red2, upper_red2)
-        red_mask = mask1 | mask2
-        
-        # Restrict to gaze window
-        x_min = max(0, gaze_x - self._gaze_window_size)
-        x_max = min(image.shape[1], gaze_x + self._gaze_window_size)
-        y_min = max(0, gaze_y - self._gaze_window_size)
-        y_max = min(image.shape[0], gaze_y + self._gaze_window_size)
-        
-        local_mask = red_mask[y_min:y_max, x_min:x_max]
-        
-        # Find red pixels in local window
-        red_pixels_local = np.where(local_mask > 0)
-        red_pixels_global = (
-            red_pixels_local[0] + y_min,
-            red_pixels_local[1] + x_min,
-        )
-        
-        # Get 3D points from cloud
-        centroid = None
-        valid_points_count = 0
-        now_sec = time.time()
-        if len(red_pixels_global[0]) > 0:
-            cloud_w = int(self._latest_pointcloud.width)
-            cloud_h = int(self._latest_pointcloud.height)
-            if cloud_w > 0 and cloud_h > 0:
-                scale_x = cloud_w / float(self._image_width)
-                scale_y = cloud_h / float(self._image_height)
 
-                py_all = red_pixels_global[0]
-                px_all = red_pixels_global[1]
-                sample_count = len(py_all)
-                if sample_count > self._max_point_samples:
-                    # Uniformly subsample to keep runtime predictable.
-                    idxs = np.linspace(0, sample_count - 1, self._max_point_samples, dtype=np.int32)
-                    py_all = py_all[idxs]
-                    px_all = px_all[idxs]
+        seed_point = self._find_seed_point_from_gaze(gaze_x, gaze_y)
+        centroid = seed_point
+        nearby_count = 0
+        if seed_point is not None:
+            nearby_count = self._publish_nearby_pointcloud(seed_point)
+        else:
+            self.get_logger().debug(
+                f'No valid 3D seed point near gaze pixel ({gaze_x}, {gaze_y}).',
+            )
+        valid_points_count = 1 if seed_point is not None else 0
+        if centroid is not None:
+            source_frame = str(self._latest_pointcloud.header.frame_id).strip()
+            output_frame = self._centroid_parent_frame.strip() or source_frame
+            centroid_out = self._transform_point_to_frame(centroid, source_frame, output_frame)
+            if centroid_out is None:
+                return
 
-                linear_indices = []
-                for py, px in zip(py_all, px_all):
-                    u = int(px * scale_x)
-                    v = int(py * scale_y)
-                    if 0 <= u < cloud_w and 0 <= v < cloud_h:
-                        linear_indices.append(v * cloud_w + u)
-
-                if linear_indices:
-                    sampled_points = point_cloud2.read_points(
-                        self._latest_pointcloud,
-                        field_names=('x', 'y', 'z'),
-                        skip_nans=False,
-                        uvs=linear_indices,
-                    )
-
-                    valid_3d_points = []
-                    for pt in sampled_points:
-                        x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
-                        if np.isfinite(x) and np.isfinite(y) and np.isfinite(z) and 0.0 < z < 10.0:
-                            valid_3d_points.append((x, y, z))
-                    valid_points_count = len(valid_3d_points)
-
-                    if valid_points_count >= max(1, self._min_valid_points):
-                        raw_center = self._robust_center(valid_3d_points)
-                        if raw_center is not None:
-                            alpha = max(0.0, min(1.0, self._center_filter_alpha))
-                            if self._filtered_centroid is None:
-                                self._filtered_centroid = raw_center
-                            else:
-                                self._filtered_centroid = (
-                                    alpha * raw_center + (1.0 - alpha) * self._filtered_centroid
-                                )
-                            centroid = self._filtered_centroid
-                            self._last_centroid_publish_time = now_sec
-                    elif (
-                        self._filtered_centroid is not None
-                        and (now_sec - self._last_centroid_publish_time) <= self._hold_last_center_sec
-                    ):
-                        # Briefly hold previous centroid across short depth dropouts.
-                        centroid = self._filtered_centroid
-
-                    if centroid is not None:
-                        source_frame = str(self._latest_pointcloud.header.frame_id).strip()
-                        output_frame = self._centroid_parent_frame.strip() or source_frame
-                        centroid_out = self._transform_point_to_frame(centroid, source_frame, output_frame)
-                        if centroid_out is None:
-                            return
-
-                        centroid_msg = Vector3(
-                            x=float(centroid_out[0]),
-                            y=float(centroid_out[1]),
-                            z=float(centroid_out[2]),
-                        )
-                        self._centroid_pub.publish(centroid_msg)
-                        self._publish_centroid_tf_msg(centroid_out, output_frame)
+            centroid_msg = Vector3(
+                x=float(centroid_out[0]),
+                y=float(centroid_out[1]),
+                z=float(centroid_out[2]),
+            )
+            self._centroid_pub.publish(centroid_msg)
+            self._publish_centroid_tf_msg(centroid_out, output_frame)
         
-        # Visualization: overlay green on detected red pixels
+        # Visualization: show gaze and seed status only.
         if self._visualize:
             viz_image = image.copy()
-            # Draw green where red was detected
-            viz_image[red_mask > 0] = [0, 255, 0]  # BGR green
             
             # Draw gaze point as red circle
             self._cv2.circle(viz_image, (gaze_x, gaze_y), 10, (0, 0, 255), 2)
             
-            # Draw window rectangle
-            self._cv2.rectangle(
-                viz_image,
-                (x_min, y_min),
-                (x_max, y_max),
-                (255, 255, 0),  # BGR cyan
-                2,
-            )
-            
-            # Draw 3D centroid projection if available
+            # Draw centroid status if available
             if centroid is not None:
                 status_text = (
-                    f'3D Centroid:({centroid[0]:.2f}, {centroid[1]:.2f}, {centroid[2]:.2f}) '
-                    f'red={len(red_pixels_global[0])} valid3d={valid_points_count}'
+                    f'Centroid(seed):({centroid[0]:.2f}, {centroid[1]:.2f}, {centroid[2]:.2f}) '
+                    f'valid3d={valid_points_count} nearby={nearby_count}'
                 )
                 self._cv2.putText(
                     viz_image,
@@ -421,7 +431,8 @@ class ObjectLocalizationNode(Node):
         
         elapsed = time.time() - start_time
         self.get_logger().info(
-            f'Process: red={len(red_pixels_global[0])}, valid3d={valid_points_count}, '
+            f'Process: seed={seed_point is not None}, nearby={nearby_count}, '
+            f'valid3d={valid_points_count}, '
             f'centroid={centroid is not None}. '
             f'Time: {elapsed*1000:.1f}ms'
         )

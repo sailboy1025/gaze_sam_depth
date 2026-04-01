@@ -1,4 +1,3 @@
 gaze_sam_depth/__pycache__/gaze_sam_seg.cpython-310.pyc
-gaze_sam_depth/assets/checkpoints/sam2.1_hiera_small.pt
-gaze_sam_depth/assets/checkpoints/sam2.1_hiera_tiny.pt
-gaze_sam_depth/assets/videos/aquarium.mp4
+assets/checkpoints/*.pt
+assets/videos

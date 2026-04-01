@@ -1,1 +1,4 @@
 gaze_sam_depth/__pycache__/gaze_sam_seg.cpython-310.pyc
+/home/hfiengineering/Documents/sxj749/ros2_ws/src/gaze_sam_depth/assets/checkpoints/sam2.1_hiera_small.pt
+/home/hfiengineering/Documents/sxj749/ros2_ws/src/gaze_sam_depth/assets/checkpoints/sam2.1_hiera_tiny.pt
+/home/hfiengineering/Documents/sxj749/ros2_ws/src/gaze_sam_depth/assets/videos/aquarium.mp4

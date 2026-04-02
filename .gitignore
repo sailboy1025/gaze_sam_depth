@@ -1,3 +1,7 @@
 gaze_sam_depth/__pycache__/gaze_sam_seg.cpython-310.pyc
 assets/checkpoints/*.pt
 assets/videos
+gaze_sam_depth/__pycache__/gc_potential_field.cpython-310.pyc
+.gitignore
+.gitignore
+gaze_sam_depth/__pycache__/object_localization.cpython-310.pyc

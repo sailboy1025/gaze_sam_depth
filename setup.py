@@ -40,6 +40,7 @@ setup(
             'sam_test = gaze_sam_depth.sam_test:main',
             'object_localization = gaze_sam_depth.object_localization:main',
             'gaze_compensation = gaze_sam_depth.gaze_compensation:main',
+            'gc_potential_field = gaze_sam_depth.gc_potential_field:main',
         ],
     },
 )

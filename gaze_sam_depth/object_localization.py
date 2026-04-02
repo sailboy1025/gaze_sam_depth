@@ -265,7 +265,7 @@ class ObjectLocalizationNode(Node):
 
         max_radius = max(0, self._seed_pixel_search_radius)
         for pixel_radius in range(max_radius + 1):
-            uvs: list[tuple[int, int]] = []
+            uvs: list[int] = []
             for dy in range(-pixel_radius, pixel_radius + 1):
                 for dx in range(-pixel_radius, pixel_radius + 1):
                     if dx * dx + dy * dy > pixel_radius * pixel_radius:
@@ -273,7 +273,7 @@ class ObjectLocalizationNode(Node):
                     u = center_u + dx
                     v = center_v + dy
                     if 0 <= u < cloud.width and 0 <= v < cloud.height:
-                        uvs.append((u, v))
+                        uvs.append(v * cloud.width + u)
 
             if not uvs:
                 continue

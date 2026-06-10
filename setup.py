@@ -41,6 +41,7 @@ setup(
             'object_localization = gaze_sam_depth.object_localization:main',
             'gaze_compensation = gaze_sam_depth.gaze_compensation:main',
             'gc_potential_field = gaze_sam_depth.gc_potential_field:main',
+            'delay_node = gaze_sam_depth.delay_node:main',
         ],
     },
 )

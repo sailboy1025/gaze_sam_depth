@@ -155,6 +155,48 @@ Notes:
 - Requires CUDA for this demo path.
 - Uses package assets for default checkpoint/video when available.
 
+---
+
+### 6) `delay_node` (`gaze_sam_depth/delay_node.py`)
+Purpose:
+- Generic relay node that subscribes to any topic and republishes with a fixed delay.
+- Useful for latency simulation, control pipeline testing, and synchronization experiments.
+
+Input topics:
+- `input_topic` (default: `/input`, type set by `message_type`)
+
+Output topics:
+- `output_topic` (default: auto-generated as `<input_topic>_delayed`, same type as input)
+
+Notable behavior:
+- Message type is configurable at runtime (for example `std_msgs/msg/String`, `geometry_msgs/msg/Vector3`, `sensor_msgs/msg/Image`).
+- If `output_topic` is empty, node publishes to `<input_topic>_delayed`.
+- If delay buffer is full, new incoming messages are dropped with throttled warning logs.
+
+Run:
+```bash
+# Example 1: relay /chatter (String) with 1.2s delay to /chatter_delayed
+ros2 run gaze_sam_depth delay_node --ros-args \
+	-p input_topic:=/chatter \
+	-p message_type:=std_msgs/msg/String \
+	-p delay_sec:=1.2
+
+# Example 2: relay /gaze_pixel (Vector3) with custom output topic
+ros2 run gaze_sam_depth delay_node --ros-args \
+	-p input_topic:=/gaze_pixel \
+	-p output_topic:=/gaze_pixel_delayed \
+	-p message_type:=geometry_msgs/msg/Vector3 \
+	-p delay_sec:=0.3
+```
+
+Key params:
+- `input_topic` (default `/input`)
+- `output_topic` (default `''`, auto -> `<input_topic>_delayed`)
+- `message_type` (default `std_msgs/msg/String`)
+- `delay_sec` (default `0.5`)
+- `queue_size` (default `100`)
+- `timer_period_sec` (default `0.01`)
+
 ## Build And Source
 
 From workspace root (`ros2_ws`):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -27,9 +28,11 @@ class GCPotentialFieldNode(Node):
         self.declare_parameter('gain_topic', '/gc_potential_field/gain')
         self.declare_parameter('distance_topic', '/gc_potential_field/min_distance')
 
-        self.declare_parameter('d0', 0.08)
-        self.declare_parameter('d_safe', 0.02)
-        self.declare_parameter('g_min', 0.1)
+        self.declare_parameter('near_dist', 0.04)
+        self.declare_parameter('far_dist', 0.20)
+        self.declare_parameter('min_scale', 0.1)
+        self.declare_parameter('max_scale', 1.0)
+        self.declare_parameter('k', 0.07)
 
         self.declare_parameter('stale_timeout_sec', 0.5)
         self.declare_parameter('frame_aliases', ['world:map'])
@@ -42,19 +45,18 @@ class GCPotentialFieldNode(Node):
         gain_topic = str(self.get_parameter('gain_topic').value)
         distance_topic = str(self.get_parameter('distance_topic').value)
 
-        self._d0 = float(self.get_parameter('d0').value)
-        self._d_safe = float(self.get_parameter('d_safe').value)
-        self._g_min = float(self.get_parameter('g_min').value)
         self._stale_timeout_sec = max(0.05, float(self.get_parameter('stale_timeout_sec').value))
         self._frame_aliases = self._parse_frame_aliases(self.get_parameter('frame_aliases').value)
         self._tf_warn_interval_sec = max(0.1, float(self.get_parameter('tf_warn_interval_sec').value))
         self._fixed_cloud_frame = str(self.get_parameter('fixed_cloud_frame').value).strip()
         self._fixed_ee_frame = str(self.get_parameter('fixed_ee_frame').value).strip()
 
-        if self._d0 <= self._d_safe:
-            raise ValueError('d0 must be greater than d_safe.')
-        if not (0.0 < self._g_min <= 1.0):
-            raise ValueError('g_min must be in (0, 1].')
+        self._validate_scale_params(
+            float(self.get_parameter('near_dist').value),
+            float(self.get_parameter('far_dist').value),
+            float(self.get_parameter('min_scale').value),
+            float(self.get_parameter('max_scale').value),
+        )
 
         self._latest_cloud: Optional[PointCloud2] = None
         self._latest_ee_pos: Optional[np.ndarray] = None
@@ -76,7 +78,11 @@ class GCPotentialFieldNode(Node):
             'gc_potential_field started: '
             f'cloud={nearby_pointcloud_topic}, ee={ee_pose_topic}, '
             f'gain={gain_topic}, distance={distance_topic}, '
-            f'd_safe={self._d_safe:.3f}, d0={self._d0:.3f}, g_min={self._g_min:.3f}, '
+            f'near_dist={self.get_parameter("near_dist").value:.3f}, '
+            f'far_dist={self.get_parameter("far_dist").value:.3f}, '
+            f'min_scale={self.get_parameter("min_scale").value:.3f}, '
+            f'max_scale={self.get_parameter("max_scale").value:.3f}, '
+            f'k={self.get_parameter("k").value:.3f}, '
             f'frame_aliases={self._frame_aliases}',
         )
 
@@ -139,7 +145,8 @@ class GCPotentialFieldNode(Node):
         d = float(np.min(distances))
         d_max = float(np.max(distances))
         d_mean = float(np.mean(distances))
-        gain = self.compute_gain(d)
+        near_dist, far_dist, min_scale, max_scale, k = self._read_scale_params()
+        gain = self.compute_scale(d, near_dist, far_dist, min_scale, max_scale, k)
 
         points_min = points_in_map.min(axis=0)
         points_max = points_in_map.max(axis=0)
@@ -159,7 +166,8 @@ class GCPotentialFieldNode(Node):
             f'[{points_min[1]:.3f}, {points_max[1]:.3f}], '
             f'[{points_min[2]:.3f}, {points_max[2]:.3f}] | '
             f'Distances: d_min={d:.4f}m, d_mean={d_mean:.4f}m, d_max={d_max:.4f}m | '
-            f'gain={gain:.3f} (d_safe={self._d_safe:.3f}, d0={self._d0:.3f}, g_min={self._g_min:.3f})'
+            f'gain={gain:.3f} (near_dist={near_dist:.3f}, far_dist={far_dist:.3f}, '
+            f'min_scale={min_scale:.3f}, max_scale={max_scale:.3f}, k={k:.3f})'
         )
 
     def _cloud_to_map_frame(self, cloud_frame: str) -> np.ndarray | None:
@@ -236,17 +244,41 @@ class GCPotentialFieldNode(Node):
 
         return xyz
 
-    def compute_gain(self, d: float) -> float:
-        """Convert obstacle distance into a smooth gain in [g_min, 1]."""
-        if d >= self._d0:
-            return 1.0
+    def _read_scale_params(self) -> tuple[float, float, float, float, float]:
+        near_dist = float(self.get_parameter('near_dist').value)
+        far_dist = float(self.get_parameter('far_dist').value)
+        min_scale = float(self.get_parameter('min_scale').value)
+        max_scale = float(self.get_parameter('max_scale').value)
+        k = float(self.get_parameter('k').value)
+        self._validate_scale_params(near_dist, far_dist, min_scale, max_scale)
+        return near_dist, far_dist, min_scale, max_scale, k
 
-        if d <= self._d_safe:
-            return self._g_min
+    def _validate_scale_params(
+        self,
+        near_dist: float,
+        far_dist: float,
+        min_scale: float,
+        max_scale: float,
+    ) -> None:
+        if near_dist >= far_dist:
+            raise ValueError('near_dist must be less than far_dist.')
+        if min_scale > max_scale:
+            raise ValueError('min_scale must be less than or equal to max_scale.')
 
-        x = (d - self._d_safe) / (self._d0 - self._d_safe)
-        gain = self._g_min + (1.0 - self._g_min) * (x * x)
-        return float(max(self._g_min, min(1.0, gain)))
+    def compute_scale(
+        self,
+        dist: float,
+        near_dist: float,
+        far_dist: float,
+        min_scale: float,
+        max_scale: float,
+        k: float,
+    ) -> float:
+        """Matches the provided GDScript formula exactly."""
+        mid = (near_dist + far_dist) / 2.0
+        x = dist - mid
+        s = min_scale + (max_scale - min_scale) * 1.0 / (1.0 + math.exp(-k * x))
+        return s
 
 
 def main(args=None) -> None:
